@@ -80,8 +80,13 @@ resonate invoke scan-1 --func scan_keyword --arg "distributed systems"
 Or start the continuous monitoring loop:
 
 ```bash
-resonate invoke monitor-1 --func monitor_hackernews
+resonate invoke monitor-1 --func monitor_hackernews --timeout 8760h
 ```
+
+A promise's timeout is its hard horizon, and a child execution can never
+outlive its parent. The monitor loop is meant to run indefinitely, so it needs
+an invocation timeout that covers the window you actually want monitored —
+otherwise the loop is cut short mid-round when the promise times out.
 
 ## How It Works
 
@@ -107,11 +112,11 @@ The OpenAI client and config live in the ephemeral world. They're injected into
 durable functions via Resonate's type-keyed dependency system:
 
 ```python
-resonate.with_dependency(OpenAI())
+resonate.with_dependency(AsyncOpenAI())
 resonate.with_dependency(AgentConfigDep(config))
 ```
 
-Inside a function, fetch them by type with `ctx.get_dependency(OpenAI)`. This
+Inside a function, fetch them by type with `ctx.get_dependency(AsyncOpenAI)`. This
 keeps durable functions free of unserializable closures and portable across
 workers.
 

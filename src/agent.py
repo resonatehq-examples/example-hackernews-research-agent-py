@@ -17,10 +17,11 @@ import json
 import os
 import urllib.parse
 import urllib.request
+from datetime import timedelta
 from typing import TYPE_CHECKING, Optional, TypedDict
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI
 from resonate.resonate import Resonate
 
 if TYPE_CHECKING:
@@ -47,6 +48,11 @@ class AgentConfigDep:
 # ============================================================================
 
 
+def _fetch_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return json.loads(response.read())
+
+
 async def search_hackernews(_: Context, keyword: str, max_results: int = 30) -> list[dict]:
     params = urllib.parse.urlencode({
         "query": keyword,
@@ -54,9 +60,11 @@ async def search_hackernews(_: Context, keyword: str, max_results: int = 30) -> 
         "tags": "story",
     })
     hn_url = f"https://hn.algolia.com/api/v1/search?{params}"
-    with urllib.request.urlopen(hn_url, timeout=30) as response:
-        data = json.loads(response.read())
-        return data.get("hits", [])
+    # urllib is blocking. Durable functions run on the worker's event loop, so a
+    # blocking call here would stall every other execution in the process —
+    # including the heartbeats that keep this worker's task claims alive.
+    data = await asyncio.to_thread(_fetch_json, hn_url)
+    return data.get("hits", [])
 
 
 # ============================================================================
@@ -65,7 +73,7 @@ async def search_hackernews(_: Context, keyword: str, max_results: int = 30) -> 
 
 
 async def analyze_story(ctx: Context, story: dict, keyword: str) -> dict:
-    client: OpenAI = ctx.get_dependency(OpenAI)
+    client: AsyncOpenAI = ctx.get_dependency(AsyncOpenAI)
 
     prompt = f"""Analyze this Hacker News story for relevance to "{keyword}":
 
@@ -89,7 +97,7 @@ Respond with JSON:
   "isInteresting": <true/false>
 }}"""
 
-    response = client.chat.completions.create(
+    response = await client.chat.completions.create(
         model="gpt-4o-mini",
         messages=[
             {
@@ -163,16 +171,19 @@ async def notify_findings(ctx: Context, findings: list[dict], keyword: str) -> N
                 for f in findings
             ],
         }
-        data = json.dumps(message).encode("utf-8")
         req = urllib.request.Request(
             slack_webhook,
-            data=data,
+            data=json.dumps(message).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
-            if resp.status == 200:
-                print("Notified via Slack", flush=True)
+
+        def post() -> int:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status
+
+        if await asyncio.to_thread(post) == 200:
+            print("Notified via Slack", flush=True)
 
 
 # ============================================================================
@@ -239,6 +250,12 @@ async def monitor_hackernews(ctx: Context):
 
     `await ctx.sleep(...)` between rounds is a durable timer: a restart during
     sleep resumes the sleep rather than triggering an immediate redundant scan.
+
+    How long this loop lives is decided by the caller, not by this function. A
+    promise's timeout is its hard horizon, and a child can never outlive its
+    parent — so the invocation must be given a timeout that covers the whole
+    intended monitoring window (see the README). When the horizon is reached the
+    promise is timed out mid-loop, wherever it happens to be.
     """
     config_dep: AgentConfigDep = ctx.get_dependency(AgentConfigDep)
     config = config_dep.config
@@ -262,7 +279,7 @@ async def monitor_hackernews(ctx: Context):
             except Exception as e:
                 print(f"Error scanning '{keyword}': {e}", flush=True)
 
-        await ctx.sleep(scan_interval_secs)
+        await ctx.sleep(timedelta(seconds=scan_interval_secs))
 
 
 # ============================================================================
@@ -281,7 +298,7 @@ async def _async_main() -> None:
     url = os.environ.get("RESONATE_URL", "http://localhost:8001")
     resonate = Resonate(url=url)
 
-    resonate.with_dependency(OpenAI())
+    resonate.with_dependency(AsyncOpenAI())
     resonate.with_dependency(AgentConfigDep(config))
     resonate.register(scan_keyword)
     resonate.register(monitor_hackernews)
@@ -292,7 +309,9 @@ async def _async_main() -> None:
     print("Run a one-time scan for a keyword:", flush=True)
     print(f"   resonate invoke scan-1 --func scan_keyword --arg \"{config['keywords'][0]}\"", flush=True)
     print("\nStart continuous monitoring of configured keywords:", flush=True)
-    print("   resonate invoke monitor-1 --func monitor_hackernews\n", flush=True)
+    print("   resonate invoke monitor-1 --func monitor_hackernews --timeout 8760h\n", flush=True)
+    print("The monitor loop runs until its promise times out, so give it a", flush=True)
+    print("timeout that covers the window you want monitored.\n", flush=True)
 
     try:
         await asyncio.Event().wait()
